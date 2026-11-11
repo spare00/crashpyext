@@ -640,7 +640,9 @@ def _parse_ps_lines(debug=False, leaders_only=True):
         line = line.strip()
         if not line or line.startswith("PID"):
             continue
-        if line.startswith(">"):
+        # Active-task markers: '>' (running) or '-' (running on a hidden
+        # offline CPU).
+        if line[0] in "<>-":
             line = line[1:].strip()
 
         parts = line.split()
@@ -651,7 +653,10 @@ def _parse_ps_lines(debug=False, leaders_only=True):
             procs.append({
                 "pid":    int(parts[0]),
                 "ppid":   int(parts[1]),
-                "cpu":    int(parts[2]),
+                # Newer crash prints this column as CPU/NUMA, e.g. "5/1"
+                # (commit 19d0582 "task: show the NUMA information in
+                # task_cpu"); older versions print the CPU number alone.
+                "cpu":    int(parts[2].split("/")[0]),
                 "task":   parts[3],
                 "state":  parts[4],
                 "mempct": parts[5],
@@ -662,6 +667,12 @@ def _parse_ps_lines(debug=False, leaders_only=True):
         except Exception as e:
             if debug:
                 print(f"[debug] parse error: {e} in line: {line}")
+
+    if not procs and output.strip():
+        # Don't fail silently: the crash 'ps' column layout has changed
+        # before (CPU -> CPU/NUMA) and a silent empty table is hard to debug.
+        print(f"[warn] no task parsed from '{cmd}' output; "
+              f"the column layout may have changed (re-run with -d).")
 
     return procs
 
