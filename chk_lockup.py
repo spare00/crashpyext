@@ -181,6 +181,9 @@ def _is_hard_watchdog_enabled(rhel_version: int) -> bool:
 # bt -a parser  (one call, shared by both detectors)
 # ---------------------------------------------------------------------------
 
+_BT_CPU_HEADER_RE = re.compile(r"\bCPU(?:/NUMA)?:\s*(\d+)\b")
+
+
 def parse_bt_all():
     """
     Parse 'bt -a' once and return a dict keyed by CPU number.
@@ -198,7 +201,7 @@ def parse_bt_all():
     i = 0
 
     while i < len(lines):
-        m = re.search(r"\bCPU:\s*(\d+)\b", lines[i])
+        m = _BT_CPU_HEADER_RE.search(lines[i])
         if not m:
             i += 1
             continue
@@ -215,7 +218,7 @@ def parse_bt_all():
         bt_lines = [lines[i]]
         i += 1
 
-        while i < len(lines) and not re.search(r"\bCPU:\s*\d+\b", lines[i]):
+        while i < len(lines) and not _BT_CPU_HEADER_RE.search(lines[i]):
             line = lines[i]
             bt_lines.append(line)
             if rflags == "N/A":
