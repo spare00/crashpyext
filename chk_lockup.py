@@ -9,10 +9,9 @@ Usage:
 Compatibility: RHEL 7 (kernel 3.10) through RHEL 10 (kernel 6.x+).
 
 Timestamp units note:
-    watchdog_touch_ts and watchdog_report_ts are written by get_timestamp(),
-    which is defined as:  running_clock() >> 30  (~= ns / 1e9 ~= seconds).
-    rq->clock is in nanoseconds, so rq_time_sec = rq->clock / 1e9.
-    Both sides are therefore in approximate seconds and are directly comparable.
+    The watchdog stores running_clock() >> 30, in units of 2^30 nanoseconds.
+    The dump check uses each CPU's rq->clock as a proxy for running_clock()
+    and shifts it the same way before comparing against the watchdog threshold.
 
 RHEL version matrix:
     RHEL 7  (el7, ~3.10): watchdog_enabled is a plain int (0/1), not a bitmask.
@@ -27,9 +26,8 @@ RHEL version matrix:
                            watchdog_report_ts EXISTS, but is a *reporting
                            suppression flag* only: touch_softlockup_watchdog()
                            writes ULONG_MAX here but does NOT reset touch_ts.
-                           The hrtimer still writes touch_ts on every tick,
-                           making touch_ts the correct elapsed-time clock on
-                           all versions.
+                           watchdog_touch_ts tracks watchdog progress and
+                           is used here to estimate elapsed time.
 """
 
 import argparse
@@ -255,33 +253,12 @@ def parse_bt_all():
 # Soft lockup detection
 # ---------------------------------------------------------------------------
 
+_WATCHDOG_TIMESTAMP_SHIFT = 30
+_WATCHDOG_UNIT_SECONDS = (1 << _WATCHDOG_TIMESTAMP_SHIFT) / 1e9
+
+
 def _get_softlockup_timestamps(rhel_version):
-    """
-    Read all per-CPU watchdog timestamps and the soft lockup threshold.
-
-    Returns (rq_time_sec, touch_ts, report_ts, softlockup_thresh) or None on error.
-
-    rq_time_sec  : list of float (rq->clock converted to seconds)
-    touch_ts     : list of int   (watchdog_touch_ts, in ~seconds)
-    report_ts    : list of int   (watchdog_report_ts, in ~seconds) or None
-    softlockup_thresh : float    (seconds)
-
-    Timestamp semantics by RHEL version:
-        ALL versions: watchdog_touch_ts is written by the watchdog hrtimer on
-                  every tick. It is the correct clock for elapsed-time on all
-                  versions.  elapsed = rq_time_sec[cpu] - touch_ts[cpu].
-
-        RHEL 7/8: touch_softlockup_watchdog() resets touch_ts to 0 as a
-                  "please reset on next hrtimer tick" signal.  touch_ts == 0
-                  means recently touched -- not a lockup.
-
-        RHEL 9+:  touch_softlockup_watchdog() instead writes ULONG_MAX to
-                  watchdog_report_ts only.  touch_ts is NOT reset -- it keeps
-                  its hrtimer-tick value.  watchdog_report_ts == ULONG_MAX
-                  means the kernel will suppress its own warning this tick
-                  (because a reschedule occurred), but the elapsed time from
-                  touch_ts is still valid and must be checked independently.
-    """
+    """Read per-CPU rq clocks in ns and watchdog timestamps and threshold in watchdog units."""
     required = ["runqueues", "watchdog_thresh", "watchdog_touch_ts"]
     for sym in required:
         if not symbol_exists(sym):
@@ -291,7 +268,6 @@ def _get_softlockup_timestamps(rhel_version):
     try:
         runqueue_addrs = percpu.get_cpu_var("runqueues")
         rq_clock       = [readSU("struct rq", addr).clock for addr in runqueue_addrs]
-        rq_time_sec    = [c / 1e9 for c in rq_clock]
 
         watchdog_thresh   = readSymbol("watchdog_thresh")
         softlockup_thresh = watchdog_thresh * 2
@@ -307,7 +283,7 @@ def _get_softlockup_timestamps(rhel_version):
             else:
                 print(f"Warning: RHEL {rhel_version} detected but watchdog_report_ts missing (unexpected kernel variant).")
 
-        return rq_time_sec, touch_ts, report_ts, float(softlockup_thresh)
+        return rq_clock, touch_ts, report_ts, softlockup_thresh
 
     except Exception as e:
         print(f"Error reading softlockup values: {e}")
@@ -327,13 +303,14 @@ def detect_soft_lockup(rhel_version, bt_map, verbose=False, summary_only=False):
         print("Failed to read required values. Exiting.")
         return
 
-    rq_time, touch_ts, report_ts, thresh = data
+    rq_clock, touch_ts, report_ts, thresh = data
+    rq_time = [clock / 1e9 for clock in rq_clock]
     ncpus   = len(rq_time)
     max_now = max(rq_time)
     has_report_ts = report_ts is not None
 
     if not summary_only:
-        print(f"  Soft lockup threshold : {thresh:.0f} seconds")
+        print(f"  Soft lockup threshold : {thresh} watchdog units (~{thresh * _WATCHDOG_UNIT_SECONDS:.2f} seconds)")
         print(f"  Timestamp source      : watchdog_touch_ts" +
               (" + watchdog_report_ts (RHEL 9+)" if has_report_ts else " (RHEL 7/8)"))
         print(f"  Max rq->clock         : {max_now:.2f} sec")
@@ -373,21 +350,6 @@ def detect_soft_lockup(rhel_version, bt_map, verbose=False, summary_only=False):
                 print(f"{cpu:<5} {rq_time[cpu]:>10.2f} {delta:>10.2f} {'--':>11} {rflags:>18} {cs:>6}  {comm:<20} Idle ({idle_reason})")
             continue
 
-        # --- Elapsed time calculation ---
-        # watchdog_touch_ts is written by the watchdog hrtimer on every tick
-        # on ALL RHEL versions. It is the correct clock for measuring how long
-        # the CPU has gone without the watchdog firing.
-        #
-        # RHEL 7/8: touch_ts == 0 means touch_softlockup_watchdog() was called
-        #           (i.e. the kernel requested a reset on the next hrtimer tick).
-        #           This is a "recently touched" signal -- not a lockup.
-        #
-        # RHEL 9+:  touch_ts is purely the hrtimer-tick timestamp.
-        #           touch_softlockup_watchdog() instead writes ULONG_MAX to
-        #           watchdog_report_ts to suppress the *report*, but does NOT
-        #           reset touch_ts. So elapsed time from touch_ts is still valid
-        #           and must still be checked -- the suppression only means the
-        #           kernel wouldn't have printed a warning this particular tick.
         tts = touch_ts[cpu]
 
         if not has_report_ts:
@@ -411,9 +373,8 @@ def detect_soft_lockup(rhel_version, bt_map, verbose=False, summary_only=False):
                     if not summary_only:
                         print(f"{cpu:<5} {rq_time[cpu]:>10.2f} {delta:>10.2f} {'--':>11} {rflags:>18} {cs:>6}  {comm:<20} OK (touch_ts=0, watchdog not yet run or touch pending)")
                 continue
-            elapsed = rq_time[cpu] - tts
         else:
-            # RHEL 9+ path: touch_ts is written by the hrtimer on every tick.
+            # RHEL 9+ path: a report reset leaves touch_ts intact.
             # It should always be a real timestamp for any CPU that has been
             # running, but guard against 0 in case the watchdog never started
             # on this CPU (e.g. hotplugged CPU, or watchdog enabled mid-run).
@@ -422,17 +383,19 @@ def detect_soft_lockup(rhel_version, bt_map, verbose=False, summary_only=False):
                     _status = _yellow("WARN (touch_ts=0, watchdog never ran on this CPU)")
                     print(f"{cpu:<5} {rq_time[cpu]:>10.2f} {delta:>10.2f} {'--':>11} {rflags:>18} {cs:>6}  {comm:<20} {_status}")
                 continue
-            elapsed = rq_time[cpu] - tts
-            # Check whether reporting was suppressed by a recent reschedule.
-            report_suppressed = (report_ts[cpu] == ULONG_MAX)
 
-        if elapsed > thresh:
+        # Match get_timestamp() and is_softlockup() before converting for display.
+        elapsed_units = (rq_clock[cpu] >> _WATCHDOG_TIMESTAMP_SHIFT) - tts
+        elapsed = elapsed_units * _WATCHDOG_UNIT_SECONDS
+        report_suppressed = has_report_ts and report_ts[cpu] == ULONG_MAX
+
+        if elapsed_units > thresh:
             locked_cpus.append(cpu)
             if not summary_only:
                 rflags_suspicious = if_bit_clear(rflags)
                 cs_kernel         = cs == "0010"
                 irq_note = " [IRQ-off+kernel]" if (rflags_suspicious and cs_kernel) else ""
-                if has_report_ts and report_suppressed:
+                if report_suppressed:
                     # Elapsed exceeds threshold but a reschedule suppressed the
                     # kernel's own report.  Still flag it -- the CPU was stuck
                     # even if the kernel hadn't printed a warning yet.
@@ -444,7 +407,7 @@ def detect_soft_lockup(rhel_version, bt_map, verbose=False, summary_only=False):
                 print(f"{cpu:<5} {rq_time[cpu]:>10.2f} {delta:>10.2f} {_elapsed_str} {rflags:>18} {cs:>6}  {comm:<20} {_status_str}")
         else:
             if not summary_only:
-                if has_report_ts and report_suppressed:
+                if report_suppressed:
                     status = "OK (reschedule reset report timer)"
                 else:
                     status = "OK"
