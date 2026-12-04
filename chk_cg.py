@@ -3,7 +3,7 @@
 # RHEL-focused, works inside crash via pykdump.API / pykdump.
 #
 # Usage inside crash:
-#   epython chk_cg.py -p <PID|TASK_POINTER>
+#   epython chk_cg.py -p <PID|TASK_POINTER> [--controller cpu|memory|both]
 #   epython chk_cg.py -l [--controller cpu|memory|both]
 #   epython chk_cg.py -l --all
 #   epython chk_cg.py -l --summary
@@ -1697,7 +1697,7 @@ def main():
     ap.add_argument("--summary", action="store_true",
                     help="With -l, print all-cgroup counts by suffix and top path; implies --all")
     ap.add_argument("-c", "--controller", choices=("cpu", "memory", "both"), default="both",
-                    help="Controller to show with --list-cgroups (default: both)")
+                    help="Controller to show for task inspection or cgroup listing (default: both)")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="Print progress messages to stderr")
     ap.add_argument("-d", "--debug", action="store_true",
@@ -1732,19 +1732,20 @@ def main():
     comm_clean = _extract_cstr(raw_comm) or _unescape_gdb_cstr(raw_comm.strip().strip('"'))
     print(f"Task: {target}  PID: {pid}  COMM: {comm_clean}")
 
-    cpu = collect_cpu(target); print_cpu(cpu)
-    rt  = collect_rt(target)
+    if args.controller in ("cpu", "both"):
+        cpu = collect_cpu(target)
+        print_cpu(cpu)
+        rt = collect_rt(target)
+        print_hierarchy(cpu, rt.get("policy") if rt else cpu.get("policy"))
 
-    # Always show the hierarchy (both CFS and RT caps per tg when available)
-    print_hierarchy(cpu, rt.get("policy") if rt else cpu.get("policy"))
+        if rt.get("policy") in (1, 2):
+            print_rt(rt)
+        else:
+            print_cfs(cpu)
 
-    # Then class-specific section
-    if rt.get("policy") in (1, 2):
-        print_rt(rt)
-    else:
-        print_cfs(cpu)
-
-    mem = collect_mem(target); print_mem(mem)
+    if args.controller in ("memory", "both"):
+        mem = collect_mem(target)
+        print_mem(mem)
 
 if __name__ == "__main__":
     main()
