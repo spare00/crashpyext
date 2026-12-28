@@ -99,20 +99,22 @@ def print_slab_usage(unit="G", debug=False, top_n=10):
     unit_label = f"{unit}iB"
 
     print(f"\nTop {top_n} slab caches by memory usage (unit: {unit_label}):")
-    print(f"{'SLABS':>10}"
+    print(f"{'ALLOCATED':>12}"
+          f"{'SLABS':>10}"
           f"{'OBJSIZE':>12}"
           f"{'SSIZE':>10}"
           f"{'MEM':>12}  CACHE")
-    print("-" * 70)
+    print("-" * 82)
 
     for s in slabs:
-        print(f"{s['slabs']:>10}"
+        print(f"{s['allocated']:>12}"
+              f"{s['slabs']:>10}"
               f"{s['objsize']:>12}"
               f"{s['slab_kb']:>10}"
               f"{scale(s['mem_kb']):>12.2f}  {s['cache']}")
 
-    print("-" * 70)
-    print(f"{'TOTAL SLAB MEMORY':>32}{scale(total_kb):>12.2f} {unit_label}")
+    print("-" * 82)
+    print(f"{'TOTAL SLAB MEMORY':>44}{scale(total_kb):>12.2f} {unit_label}")
 
 # ---------------------------------------------------------------------------
 # tmpfs superblock walk
@@ -1027,7 +1029,7 @@ def main():
     group.add_argument("-c", "--commands", action="store_true",
                        help="Show aggregated memory usage per command "
                             "(with -v: also show thread counts)")
-    group.add_argument("-s", "--slab", action="store_true",
+    group.add_argument("-l", "--slab", action="store_true",
                        help="Show slab cache memory usage (from kmem -s)")
 
     parser.add_argument("-v", "--verbose", action="store_true",
@@ -1062,7 +1064,7 @@ def main():
                                    verbose=args.verbose, sort=args.sort)
         return
 
-    # -s
+    # -l
     if args.slab:
         print_slab_usage(unit=unit, debug=args.debug, top_n=10)
         return
